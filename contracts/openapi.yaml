@@ -1,0 +1,534 @@
+openapi: 3.1.0
+info:
+  title: PP GPU model servers
+  version: 1.0.0
+  description: |
+    Contract between pp-worker (caller) and the GPU model servers (STT, TTS, embedding).
+    Each server implements the common endpoints plus its own group (tag).
+    The mock server implements all groups on one port.
+
+    Common rules
+    - Auth: `Authorization: Bearer <MODEL_API_KEY>`. Voice management uses `ADMIN_API_KEY`.
+    - Every request may carry `X-Request-Id`, `X-Priority` (qa|live|batch) and `X-Deadline-Ms`
+      (remaining milliseconds; after that the result is not needed and the server answers 504).
+    - One priority queue in front of inference, one inference at a time. `qa` is never rejected,
+      `batch` gets 429 + `Retry-After` when its queue is full.
+    - Decoding settings live in server config files, not in requests. Responses report `config_id`.
+    - Servers never log audio or text, only request id, sizes and timings.
+
+servers:
+  - url: http://localhost:8000
+    description: mock server (all groups)
+
+security:
+  - modelKey: []
+
+tags:
+  - name: common
+  - name: stt
+    description: L6 speech to text
+  - name: tts
+    description: L7 text to speech
+  - name: embedding
+    description: L9 embeddings (OpenAI compatible)
+
+paths:
+  /healthz:
+    get:
+      tags: [common]
+      summary: Process is alive
+      security: []
+      responses:
+        "200":
+          description: alive
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Status"}
+
+  /readyz:
+    get:
+      tags: [common]
+      summary: Model is loaded and warmed up
+      security: []
+      responses:
+        "200":
+          description: ready
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Status"}
+        "503": {$ref: "#/components/responses/Loading"}
+
+  /v1/info:
+    get:
+      tags: [common]
+      summary: Engine, model, device and limits
+      responses:
+        "200":
+          description: info
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Info"}
+        "401": {$ref: "#/components/responses/Error"}
+
+  /v1/transcriptions:
+    post:
+      tags: [stt]
+      summary: Synchronous transcription (audio up to 60 s)
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - $ref: "#/components/parameters/Priority"
+        - $ref: "#/components/parameters/Deadline"
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [audio]
+              properties:
+                audio:
+                  type: string
+                  format: binary
+                  description: WAV, 16 kHz, mono, s16le, up to 60 s
+                params:
+                  type: string
+                  description: JSON-encoded TranscriptionParams
+      responses:
+        "200":
+          description: transcription
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Transcription"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "413": {$ref: "#/components/responses/Error"}
+        "422": {$ref: "#/components/responses/Error"}
+        "429": {$ref: "#/components/responses/QueueFull"}
+        "503": {$ref: "#/components/responses/Loading"}
+        "504": {$ref: "#/components/responses/Error"}
+
+  /v1/transcriptions/jobs:
+    post:
+      tags: [stt]
+      summary: Register a long transcription job
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - $ref: "#/components/parameters/Priority"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/TranscriptionJobRequest"}
+      responses:
+        "202":
+          description: accepted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [job_id]
+                properties:
+                  job_id: {type: string}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "429": {$ref: "#/components/responses/QueueFull"}
+
+  /v1/transcriptions/jobs/{job_id}:
+    parameters:
+      - name: job_id
+        in: path
+        required: true
+        schema: {type: string}
+    get:
+      tags: [stt]
+      summary: Job status and result (results kept for 1 hour)
+      responses:
+        "200":
+          description: job
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/TranscriptionJob"}
+        "401": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+    delete:
+      tags: [stt]
+      summary: Cancel and delete a job
+      responses:
+        "204": {description: deleted}
+        "401": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+
+  /v1/speech:
+    post:
+      tags: [tts]
+      summary: Synthesize normalized text with a persona voice and style
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - $ref: "#/components/parameters/Priority"
+        - $ref: "#/components/parameters/Deadline"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/SpeechRequest"}
+      responses:
+        "200":
+          description: |
+            stream=false: a WAV file (mono s16le, engine sample rate).
+            stream=true: raw PCM chunks (`audio/L16; rate=<engine rate>; channels=1`), first chunk target 0.7 s.
+            A mid-stream error closes the connection.
+          headers:
+            X-Engine: {schema: {type: string}}
+            X-Model-Version: {schema: {type: string}}
+            X-Config-Id: {schema: {type: string}}
+            X-Audio-Seconds: {schema: {type: number}, description: only when stream=false}
+            X-Queue-Ms: {schema: {type: integer}}
+            X-Infer-Ms: {schema: {type: integer}, description: only when stream=false}
+            X-Style-Fallback: {schema: {type: string}, description: set to `neutral` when style_id is unknown for this voice}
+          content:
+            audio/wav:
+              schema: {type: string, format: binary}
+            audio/L16:
+              schema: {type: string, format: binary}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "413": {$ref: "#/components/responses/Error"}
+        "422": {$ref: "#/components/responses/Error"}
+        "429": {$ref: "#/components/responses/QueueFull"}
+        "503": {$ref: "#/components/responses/Loading"}
+        "504": {$ref: "#/components/responses/Error"}
+
+  /v1/voices:
+    get:
+      tags: [tts]
+      summary: Registered voices
+      security:
+        - adminKey: []
+      responses:
+        "200":
+          description: voices
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [voices]
+                properties:
+                  voices:
+                    type: array
+                    items: {$ref: "#/components/schemas/Voice"}
+        "401": {$ref: "#/components/responses/Error"}
+    post:
+      tags: [tts]
+      summary: Register (or replace) one style of a voice from reference audio
+      description: The voice bank in S3/RDS is the source of truth; pp-worker re-registers voices when a server starts.
+      security:
+        - adminKey: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [voice_id, style_id, ref_audio, ref_text]
+              properties:
+                voice_id: {type: string}
+                style_id: {type: string}
+                ref_audio:
+                  type: string
+                  format: binary
+                  description: WAV, mono, 5 to 15 s
+                ref_text: {type: string}
+      responses:
+        "201":
+          description: registered
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Voice"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "413": {$ref: "#/components/responses/Error"}
+
+  /v1/embeddings:
+    post:
+      tags: [embedding]
+      summary: OpenAI-compatible embeddings (normalized vectors)
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - $ref: "#/components/parameters/Priority"
+        - $ref: "#/components/parameters/Deadline"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/EmbeddingRequest"}
+      responses:
+        "200":
+          description: embeddings
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/EmbeddingResponse"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "413": {$ref: "#/components/responses/Error"}
+        "429": {$ref: "#/components/responses/QueueFull"}
+        "503": {$ref: "#/components/responses/Loading"}
+        "504": {$ref: "#/components/responses/Error"}
+
+components:
+  securitySchemes:
+    modelKey:
+      type: http
+      scheme: bearer
+    adminKey:
+      type: http
+      scheme: bearer
+      description: separate key for management APIs
+
+  parameters:
+    RequestId:
+      name: X-Request-Id
+      in: header
+      required: false
+      description: UUID made by pp-worker; echoed back as `request_id`. Generated by the server when missing.
+      schema: {type: string}
+    Priority:
+      name: X-Priority
+      in: header
+      required: false
+      schema:
+        type: string
+        enum: [qa, live, batch]
+        default: batch
+    Deadline:
+      name: X-Deadline-Ms
+      in: header
+      required: false
+      description: Remaining time budget in milliseconds, counted from when the server receives the request.
+      schema: {type: integer, minimum: 1}
+
+  responses:
+    Error:
+      description: error
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    QueueFull:
+      description: batch queue is full
+      headers:
+        Retry-After: {schema: {type: integer}}
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    Loading:
+      description: model is loading
+      headers:
+        Retry-After: {schema: {type: integer}}
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, retryable]
+          properties:
+            code:
+              type: string
+              examples: [invalid_request, unauthorized, too_large, unsupported, queue_full, loading, deadline_exceeded, not_found, internal]
+            message: {type: string}
+            retryable: {type: boolean}
+
+    Status:
+      type: object
+      required: [status]
+      properties:
+        status: {type: string, enum: [ok, loading]}
+
+    Timing:
+      type: object
+      required: [queue_ms, infer_ms]
+      properties:
+        queue_ms: {type: integer, minimum: 0}
+        infer_ms: {type: integer, minimum: 0}
+
+    Info:
+      type: object
+      required: [engine, model, model_version, device, dtype, config_id, features, limits]
+      properties:
+        engine: {type: string, examples: [faster-whisper, mock]}
+        model: {type: string}
+        model_version: {type: string, description: model revision (e.g. Hugging Face commit)}
+        device: {type: string, examples: [cuda, cpu]}
+        dtype: {type: string, examples: [float16, int8]}
+        config_id: {type: string}
+        features:
+          type: array
+          items: {type: string}
+          examples: [[stt, stt_jobs], [tts, tts_stream], [embedding]]
+        limits:
+          type: object
+          additionalProperties: true
+          description: e.g. max_audio_s, max_text_chars, max_batch, max_input_chars, dim
+
+    TranscriptionParams:
+      type: object
+      properties:
+        language: {type: string, default: ko}
+        prev_text:
+          type: string
+          description: last one or two sentences of the previous chunk
+        hotwords:
+          type: array
+          items: {type: string}
+        vad: {type: boolean, default: true}
+        ref:
+          type: object
+          additionalProperties: true
+          description: opaque reference echoed for tracing only (e.g. rehearsal_id, chunk_no)
+
+    Word:
+      type: object
+      required: [w, start, end, p]
+      description: one eojeol (space-separated word). Times in seconds from the start of the sent audio.
+      properties:
+        w: {type: string}
+        start: {type: number, minimum: 0}
+        end: {type: number, minimum: 0}
+        p: {type: number, minimum: 0, maximum: 1}
+
+    Segment:
+      type: object
+      required: [start, end, text, avg_logprob, no_speech_prob, compression_ratio]
+      properties:
+        start: {type: number, minimum: 0}
+        end: {type: number, minimum: 0}
+        text: {type: string}
+        avg_logprob: {type: number}
+        no_speech_prob: {type: number}
+        compression_ratio: {type: number}
+
+    Quality:
+      type: object
+      required: [avg_logprob, speech_ratio, low_conf_word_ratio]
+      properties:
+        avg_logprob: {type: number}
+        speech_ratio: {type: number, minimum: 0, maximum: 1}
+        low_conf_word_ratio: {type: number, minimum: 0, maximum: 1}
+
+    Transcription:
+      type: object
+      required: [request_id, engine, model, model_version, config_id, language, audio_s, text, words, segments, quality, timing]
+      properties:
+        request_id: {type: string}
+        engine: {type: string}
+        model: {type: string}
+        model_version: {type: string}
+        config_id: {type: string}
+        language: {type: string}
+        audio_s: {type: number, minimum: 0}
+        text:
+          type: string
+          description: fillers are kept; numbers and symbols as the engine produced them; empty when there is no speech
+        words:
+          type: array
+          items: {$ref: "#/components/schemas/Word"}
+        segments:
+          type: array
+          items: {$ref: "#/components/schemas/Segment"}
+        quality: {$ref: "#/components/schemas/Quality"}
+        timing: {$ref: "#/components/schemas/Timing"}
+
+    TranscriptionJobRequest:
+      type: object
+      required: [audio_url]
+      properties:
+        audio_url:
+          type: string
+          description: short-lived signed URL (WAV 16 kHz mono, up to 2 hours)
+        params: {$ref: "#/components/schemas/TranscriptionParams"}
+
+    TranscriptionJob:
+      type: object
+      required: [job_id, status, progress]
+      properties:
+        job_id: {type: string}
+        status: {type: string, enum: [queued, running, done, failed]}
+        progress: {type: number, minimum: 0, maximum: 1}
+        result:
+          oneOf:
+            - {$ref: "#/components/schemas/Transcription"}
+            - {type: "null"}
+        error:
+          oneOf:
+            - {$ref: "#/components/schemas/Error"}
+            - {type: "null"}
+
+    SpeechRequest:
+      type: object
+      required: [text, voice_id]
+      properties:
+        text:
+          type: string
+          maxLength: 300
+          description: already normalized by pp-worker (numbers, units and acronyms spelled out in Korean)
+        voice_id: {type: string}
+        style_id: {type: string, default: neutral}
+        speed: {type: number, default: 1.0, minimum: 0.5, maximum: 2.0}
+        stream: {type: boolean, default: false}
+        format: {type: string, enum: [wav], default: wav}
+        seed: {type: integer, default: 0}
+
+    Voice:
+      type: object
+      required: [voice_id, styles, engine]
+      properties:
+        voice_id: {type: string}
+        styles:
+          type: array
+          items: {type: string}
+        engine: {type: string}
+        ref_text: {type: string}
+
+    EmbeddingRequest:
+      type: object
+      required: [input]
+      properties:
+        model: {type: string, description: accepted for OpenAI compatibility; the server uses its configured model}
+        input:
+          oneOf:
+            - {type: string}
+            - {type: array, items: {type: string}, minItems: 1}
+          description: up to 64 items, each up to 1,000 characters
+
+    EmbeddingResponse:
+      type: object
+      required: [object, data, model, request_id, engine, model_version, config_id, timing]
+      properties:
+        object: {type: string, const: list}
+        data:
+          type: array
+          items:
+            type: object
+            required: [object, index, embedding]
+            properties:
+              object: {type: string, const: embedding}
+              index: {type: integer, minimum: 0}
+              embedding:
+                type: array
+                items: {type: number}
+                description: L2-normalized
+        model: {type: string}
+        usage:
+          type: object
+          properties:
+            prompt_tokens: {type: integer}
+            total_tokens: {type: integer}
+        request_id: {type: string}
+        engine: {type: string}
+        model_version: {type: string}
+        config_id: {type: string}
+        timing: {$ref: "#/components/schemas/Timing"}

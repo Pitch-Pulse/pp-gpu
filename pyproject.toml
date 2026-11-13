@@ -1,0 +1,46 @@
+[project]
+name = "pp-gpu"
+version = "0.1.0"
+description = "GPU model servers (STT, TTS, embedding) for PP"
+readme = "README.md"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "pydantic>=2.7",
+    "pydantic-settings>=2.3",
+    "python-multipart>=0.0.9",
+]
+
+[project.optional-dependencies]
+# Engine extras are added per issue (#2 stt, #3 embedding, #4 tts) and installed per Docker image.
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "httpx>=0.27",
+    "ruff>=0.6",
+    "pyyaml>=6",
+    "jsonschema>=4.23",
+    "openapi-spec-validator>=0.7",
+]
+
+[project.scripts]
+pp-gpu-mock = "pp_gpu.mock.app:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pp_gpu"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
