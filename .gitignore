@@ -1,0 +1,41 @@
+# Project documentation and generated documents (docs live in Notion)
+/docs/
+/output/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+build/
+dist/
+
+# Model weights and caches (never commit; mount a volume instead)
+/models/
+.cache/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.onnx
+*.ckpt
+
+# Local audio used for manual checks (test fixtures are generated in code)
+/samples/
+
+# Local environment files (keep example files)
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# Runtime logs
+*.log
+
+# Editors and OS
+.idea/
+.vscode/
+.DS_Store
